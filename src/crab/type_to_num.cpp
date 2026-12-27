@@ -100,18 +100,32 @@ bool TypeToNumDomain::operator<=(const TypeToNumDomain& other) const {
     return values_ <= values;
 }
 
+// The fields whose intervals describe a value of `type`. Unlike the signed interval of a number, the unsigned one can
+// say that it is not 0. It restricts the number that the signed one leaves, so it comes after that.
+static std::vector<DataKind> kinds_with_intervals(const TypeEncoding type) {
+    std::vector<DataKind> res = type_to_kinds.at(type);
+    if (type == T_NUM) {
+        res.push_back(DataKind::uvalues);
+    }
+    return res;
+}
+
+static bool says_something(const DataKind kind, const Interval& interval) {
+    return kind == DataKind::uvalues ? !(Interval::unsigned_int(64) <= interval) : !interval.is_top();
+}
+
 std::vector<std::pair<Variable, Interval>>
 TypeToNumDomain::intervals_of_types_absent_here(const TypeToNumDomain& other) const {
     std::vector<std::pair<Variable, Interval>> result;
     // A location that is not tracked here may have any type here, so none is absent.
     for (const Location& location : types_.locations()) {
-        for (const auto& [type, kinds] : type_to_kinds) {
+        for (const TypeEncoding type : type_to_kinds | std::views::keys) {
             if (types_.may_have_type(location, type) || !other.types_.may_have_type(location, type)) {
                 continue;
             }
-            for (const DataKind kind : kinds) {
+            for (const DataKind kind : kinds_with_intervals(type)) {
                 const Interval value = other.values_.eval_interval(location[kind]);
-                if (!value.is_top()) {
+                if (says_something(kind, value)) {
                     result.emplace_back(location[kind], value);
                 }
             }
@@ -136,7 +150,7 @@ void TypeToNumDomain::operator|=(const TypeToNumDomain& other) {
         *this = other;
         // No return: the zone in `other` may not be fully closed. Falling through
         // to join_values triggers zone self-join, whose closure step tightens
-        // difference constraints (e.g. r2.uvalue-r1.uvalue<=-2 vs <=-1).
+        // difference constraints (e.g. r2.svalue-r1.svalue<=-2 vs <=-1).
     }
     if (other.is_bottom()) {
         return;
@@ -169,14 +183,16 @@ TypeToNumDomain TypeToNumDomain::operator&(TypeToNumDomain other) const {
             if (res.types_.get_type(location) == type || !res.types_.may_have_type(location, type)) {
                 continue;
             }
-            for (const DataKind kind : kinds) {
+            for (const DataKind kind : kinds_with_intervals(type)) {
                 const Variable field = location[kind];
                 const Interval interval = res.values_.eval_interval(field) & other.values_.eval_interval(field);
-                if (!interval.is_bottom() && !interval.is_top()) {
+                if (!interval.is_bottom() && says_something(kind, interval)) {
                     alternative_intervals.emplace_back(field, interval);
                 }
-                res.values_.havoc(field);
-                other.values_.havoc(field);
+            }
+            for (const DataKind kind : kinds) {
+                res.values_.havoc(location[kind]);
+                other.values_.havoc(location[kind]);
             }
         }
     }
@@ -310,9 +326,24 @@ void TypeToNumDomain::assign(const Location& lhs, const Location& rhs) {
     }
 }
 
+void TypeToNumDomain::assume_zero_extended(const Location& location, const int width) {
+    using namespace dsl_syntax;
+    // Such a number is not negative, so it is the same one in both views.
+    const Variable svalue = location[DataKind::svalues];
+    if (!(eval_interval(svalue) <= Interval::unsigned_int(width))) {
+        assume(svalue >= 0);
+        assume(svalue <= Number::max_uint(width));
+    }
+}
+
 void TypeToNumDomain::assign_number(const Location& location) {
     forget_fields(location, TypeSet::all());
     types_.assign_type(location, T_NUM);
+}
+
+void TypeToNumDomain::assign_number(const Location& location, const Number& n) {
+    assign_number(location);
+    values_.set(location[DataKind::svalues], Interval{n.sign_extend(64)});
 }
 
 void TypeToNumDomain::assign_pointer(const Location& location, const TypeEncoding type, const bool maybe_null) {
@@ -321,7 +352,6 @@ void TypeToNumDomain::assign_pointer(const Location& location, const TypeEncodin
     if (maybe_null) {
         types_.assign_type(location, TypeSet{T_NUM, type});
         values_.assign(location[DataKind::svalues], 0);
-        values_.assign(location[DataKind::uvalues], 0);
     } else {
         types_.assign_type(location, type);
     }
@@ -373,6 +403,23 @@ FiniteDomain& TypeToNumDomain::numbers([[maybe_unused]] const Location& result,
         return is_defined_where(operand[DataKind::svalues], result[DataKind::svalues]);
     }));
     return *values_.operator->();
+}
+
+void TypeToNumDomain::assume_comparison(const Condition::Op op, const bool is64, const Location& left,
+                                        const std::variant<Location, int64_t>& right) {
+    if (is_bottom()) {
+        return;
+    }
+    bool possible{};
+    if (const auto* imm = std::get_if<int64_t>(&right)) {
+        possible = numbers(left).assume(op, is64, left[DataKind::svalues], *imm);
+    } else {
+        const Location& operand = std::get<Location>(right);
+        possible = numbers(left, {operand}).assume(op, is64, left[DataKind::svalues], operand[DataKind::svalues]);
+    }
+    if (!possible) {
+        set_to_bottom();
+    }
 }
 
 // ============================================================================
