@@ -242,7 +242,7 @@ static bool offsets_decide_pointer_comparison(const TypeToNumDomain& state, cons
 /// zero), so a comparison that the checker lets through is decided here. The question is asked again because the
 /// checker requires nothing of a privileged program's comparisons: this is what keeps the transformer sound on its own.
 ///
-/// Only arithmetic moves a pointer, and arithmetic is admitted on four types alone (TS_POINTER: the type constraints of
+/// Only arithmetic moves a pointer, and arithmetic is admitted on five types alone (TS_POINTER: the type constraints of
 /// Bin, which every program gets). A pointer of any other type is where the runtime put it.
 static bool is_within_region(const TypeToNumDomain& state, const AnalysisContext& context, const Reg& reg,
                              const TypeEncoding type) {
@@ -600,7 +600,6 @@ void EbpfTransformer::do_load(const Mem& b, const Reg& target) {
         case T_ALLOC_MEM:
         case T_SOCKET:
             // The contents are not tracked. Only numbers are ever stored there (ValidStore).
-            // T_ALLOC_MEM remains a TODO for proper load semantics (offset-tracked content).
             assign_loaded_number(state, target, width, b.is_signed);
             break;
         case T_UNINIT:
